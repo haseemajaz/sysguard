@@ -104,24 +104,45 @@ class HostReader:
             return "", False
         if not main:
             return "", True
-        pieces = [f"# source: {self.ssh_path}"]
-        for line in main.splitlines():
+        pieces = self._expand_ssh(self.ssh_path, main, depth=0, stack=())
+        return "\n".join(pieces), True
+
+    # sshd allows several whitespace-separated Include patterns per line and
+    # includes may nest; cap the nesting so a cycle cannot recurse forever.
+    _MAX_INCLUDE_DEPTH = 8
+
+    def _expand_ssh(self, path: Path, content: str, depth: int,
+                    stack: tuple[Path, ...]) -> list[str]:
+        """Source-tagged lines for one config file, Includes expanded in place."""
+        pieces = [f"# source: {path}"]
+        stack = stack + (path.resolve(),)
+        for line in content.splitlines():
             stripped = line.strip()
             parts = stripped.split(None, 1)
             if not stripped.startswith("#") and len(parts) == 2 and parts[0].lower() == "include":
-                pattern = parts[1].split("#", 1)[0].strip()
-                if pattern:
-                    path = Path(pattern)
-                    if not path.is_absolute():
-                        path = self.ssh_path.parent / path
-                    for candidate in sorted(glob.glob(str(path))):
-                        content = self._read(Path(candidate))
-                        if content:
-                            pieces.append(f"# source: {candidate}")
-                            pieces.append(content.rstrip("\n"))
+                for pattern in parts[1].split("#", 1)[0].split():
+                    candidate_pattern = Path(pattern)
+                    if not candidate_pattern.is_absolute():
+                        # Relative patterns resolve against the directory of
+                        # the file containing the Include, not the main config.
+                        candidate_pattern = path.parent / candidate_pattern
+                    for candidate in sorted(glob.glob(str(candidate_pattern))):
+                        candidate_path = Path(candidate)
+                        if candidate_path.resolve() in stack:
+                            pieces.append(f"# include-error: cycle {candidate}")
+                            continue
+                        if depth + 1 > self._MAX_INCLUDE_DEPTH:
+                            pieces.append(f"# include-error: depth {candidate}")
+                            continue
+                        included = self._read(candidate_path)
+                        if included:
+                            pieces.extend(self._expand_ssh(
+                                candidate_path, included, depth + 1, stack))
+                # Lines after the Include belong to this file again.
+                pieces.append(f"# source: {path}")
                 continue
             pieces.append(line)
-        return "\n".join(pieces), True
+        return pieces
 
     def ssh_config_sourced(self) -> str:
         """Return config lines tagged with `# source: PATH`, in sshd processing order."""

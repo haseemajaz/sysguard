@@ -61,10 +61,20 @@ def check_ssh_config(text: str) -> list[Finding]:
     scope = "global"
     source: str | None = None
     effective: dict[tuple[str, str], tuple[str, tuple[str, str, str], str | None]] = {}
+    include_errors: list[Finding] = []
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("# source:"):
             source = stripped.split(":", 1)[1].strip()
+            continue
+        if stripped.startswith("# include-error:"):
+            # An Include cycle or depth cap means part of the config was not
+            # audited; fail closed with unknown instead of an all-clear.
+            reason, _, path = stripped.split(":", 1)[1].strip().partition(" ")
+            include_errors.append(Finding(
+                "ssh", "unknown",
+                f"sshd Include could not be fully expanded ({reason})",
+                {"path": path.strip(), "reason": reason}))
             continue
         if not stripped or stripped.startswith("#"):
             continue
@@ -95,7 +105,7 @@ def check_ssh_config(text: str) -> list[Finding]:
         if finding_source:
             detail["source"] = finding_source
         findings.append(Finding(rule[0], "warning", rule[2], detail))
-    return findings
+    return findings + include_errors
 
 
 def evaluate_disk(used_percent: float, warn_at: float = 85.0, critical_at: float = 95.0,
